@@ -22,6 +22,7 @@ MIN_SPAN = 14.0          # brief rule B
 PRE_COUNT, PRE_SPAN = 6, 10.0    # confirmation: strictly before onset
 POST_COUNT, POST_SPAN = 7, 14.0  # confirmation: at or after onset
 CONTRAST = 0.13          # min log contrast for a real departure (~14%)
+SPIKE_FLOOR = 0.24       # min log elevation for a spike candidate (~27%)
 
 
 def med(xs):
@@ -413,7 +414,7 @@ def classify(t, v):
         decay0 = med(mid_s[len(mid_s) // 2:]) < med(mid_s[:max(1, len(mid_s) // 2)]) - 0.3
         after_gap0 = rj > 0 and kt[rj] - kt[rj - 1] > 5.0
         transient0 = after_gap0 and (decay0 or kx[rj] - kx[rk - 1] > 0.15)
-        if csig and ce1 > e1 and ce1 >= 0.24 and not transient0:
+        if csig and ce1 > e1 and ce1 >= SPIKE_FLOOR and not transient0:
             spike_sig = True
             e1 = ce1
         decay = decay0
@@ -432,7 +433,7 @@ def classify(t, v):
         frac_out = (sum(1 for i2 in range(m)
                         if not (rj <= i2 < rk) and kx[i2] > thr_rec) / n_out
                     if n_out > 0 else 1.0)
-        if (csig and ce1 >= 0.24 and ce2 > 0.5 * ce1 and net < 0.55 * ce1
+        if (csig and ce1 >= SPIKE_FLOOR and ce2 > 0.5 * ce1 and net < 0.55 * ce1
                 and span_ok and not transient and others < 2
                 and frac_out <= 0.25
                 and (ce1 >= 0.35 or (rk - rj >= 6 and others == 0))):

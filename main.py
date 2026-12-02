@@ -139,16 +139,16 @@ def _gate(active_times, onset):
 def _refine_slow(ct, cy, base, onset2, bidx):
     """Stage 3 onset refinement for slow climbs (quartile-chord method).
 
-    On a wide-smoothed copy of the series, starting the search at the
-    walk-back onset, find where the level crosses a quarter and three
-    quarters of the total contrast.  When that climb takes more than ten
-    days, the walk-back onset is biased late, so extrapolate the chord
-    between the two crossings back down toward the baseline level.  Two
-    guards keep the correction honest: the crossings are searched only
-    from the departure itself (a noise excursion earlier in the series
-    cannot pose as the quarter crossing), and a departure that jumps
-    abruptly across the walk-back onset is a step or the first stage of
-    a two-stage change, whose onset the walk-back already found, so it
+    On a wide-smoothed copy of the series, find where the level crosses
+    a quarter and three quarters of the total contrast, counting only
+    crossings the level sustains for a few blocks (a one-block noise
+    burst above a threshold is not a crossing).  When that climb takes
+    more than ten days, the walk-back onset is biased late, so
+    extrapolate the chord between the two crossings back down toward
+    the baseline level.  One guard keeps it honest: a departure that
+    jumps abruptly across the walk-back onset (the smoothed level four
+    blocks either side of it) is a step or the first stage of a
+    two-stage change, whose onset the walk-back already found, so it
     is left alone.  Abrupt changes, whose crossings nearly coincide,
     and gap jumps are likewise untouched.
     """
@@ -165,31 +165,35 @@ def _refine_slow(ct, cy, base, onset2, bidx):
         bmed.append(_med(cy[s:s + bsz]))
         bt.append(ct[min(m - 1, s + bsz - 1)])
     sm = _roll_med(bmed, 5)
-    start = min(len(sm) - 1, bidx // bsz)
-    i25 = None
-    i75 = None
-    for i in range(start, len(sm)):
-        if i25 is None and sm[i] >= base + 0.25 * ctot:
-            i25 = i
-        if i75 is None and sm[i] >= base + 0.75 * ctot:
-            i75 = i
+
+    def sustained_crossing(thr):
+        # first block at or above thr that stays near it for the next
+        # few blocks: a genuine crossing, not a one-block noise burst
+        for i in range(len(sm)):
+            if sm[i] >= thr and min(sm[i:i + 4]) >= thr - 0.08:
+                return i
+        return None
+
+    i25 = sustained_crossing(base + 0.25 * ctot)
+    i75 = sustained_crossing(base + 0.75 * ctot)
     if i25 is None or i75 is None:
         return onset2
     t25 = bt[i25]
     t75 = bt[i75]
     if t75 - t25 <= 10.0:
         return onset2
-    ib = None
-    ia = None
+    ion = None
     for i in range(len(sm)):
-        if ib is None and bt[i] >= onset2 - 2.0:
-            ib = i
-        if ia is None and bt[i] >= onset2 + 2.0:
-            ia = i
-    if ib is not None and ia is not None and sm[ia] - sm[ib] >= 0.30:
-        return onset2  # an abrupt jump across the onset: a step, or the
-        # first stage of a two-stage change; the chord presumes one climb
-    onset3 = t25 - 0.4 * (t75 - t25)
+        if bt[i] >= onset2:
+            ion = i
+            break
+    if ion is not None:
+        ib = max(0, ion - 4)
+        ia = min(len(sm) - 1, ion + 4)
+        if sm[ia] - sm[ib] >= 0.30:
+            return onset2  # an abrupt jump across the onset: a step, or
+            # the first stage of a two-stage change; one climb presumed
+    onset3 = t25 - 0.45 * (t75 - t25)
     lo = onset2 - max(10.0, 0.75 * (t75 - t25))
     if onset3 < lo:
         onset3 = lo
@@ -232,7 +236,7 @@ def _persistent(ct, cy, sigma):
     for i in range(nb):
         pw[i + 1] = pw[i] + bmean[i] * bcount[i]
         pc[i + 1] = pc[i] + bcount[i]
-    best = None
+    scored = []
     for s in range(1, nb):
         npre = pc[s]
         npost = pc[nb] - pc[s]
@@ -242,16 +246,37 @@ def _persistent(ct, cy, sigma):
         if con <= 0:
             continue
         z = con / (sigma * math.sqrt(1.0 / npre + 1.0 / npost))
-        if best is None or z > best[0]:
-            best = (z, s)
-    if best is None:
+        if z >= 4.0:
+            scored.append((z, s))
+    if not scored:
         return None
-    z, sb = best
-    split = bstart[sb]
+    scored.sort(reverse=True)
+    # Try the strongest splits in order (a few, kept apart so they are
+    # genuinely different candidates): the single best split can be a
+    # noise artefact whose segment then fails the persistence tests,
+    # while a slightly weaker split is the real departure.
+    tried = []
+    splits = []
+    for z, s in scored:
+        if all(abs(s - t) >= 3 for t in tried):
+            tried.append(s)
+            splits.append(s)
+        if len(splits) >= 5:
+            break
+    for sb in splits:
+        cand = _persistent_at(ct, cy, sigma, bstart[sb])
+        if cand is not None:
+            return cand
+    return None
+
+
+def _persistent_at(ct, cy, sigma, split):
+    """Persistent-departure candidate for one chosen split, or None."""
+    m = len(cy)
     if split < 1 or split >= m:
         return None
     c_med = _med(cy[split:]) - _med(cy[:split])
-    if c_med < _MIN_CONTRAST or z < 4.0:
+    if c_med < _MIN_CONTRAST:
         return None
     # Baseline from the earliest readings, then walk back to its departure.
     # The walk-back baseline uses only the earliest readings (later ones
@@ -317,7 +342,8 @@ def _spike(ct, cy):
     mildly dipped reading are merged.  Guards: a minimum elevation floor
     (stricter for two/three-reading runs, which must also be level, span at
     least a day, and clear the higher floor at every reading), a recurrence
-    veto (no second elevated run), an elevated-fraction veto (too much of
+    veto (no second run near the candidate's level; for short regions, no
+    second elevated run at all), an elevated-fraction veto (too much of
     the rest of the series near the spike level means a recurring operating
     level, not a spike), and a restart-transient veto (a run that decays
     across a long preceding gap).
@@ -377,8 +403,15 @@ def _spike(ct, cy):
             if rj == ri:
                 continue
             s2, e2 = runs[rj]
-            if e2 - s2 + 1 >= 2 and _med(cy[s2:e2 + 1]) - lb >= SPIKE_FLOOR:
-                veto = True  # a second elevated region: recurrence
+            if e2 - s2 + 1 < 2:
+                continue
+            other = _med(cy[s2:e2 + 1])
+            if cnt <= 3:
+                if other - lb >= SPIKE_FLOOR:
+                    veto = True  # short regions need a unique elevation
+                    break
+            elif other >= level - 0.25:
+                veto = True  # a second region near this level: recurrence
                 break
         if veto:
             continue

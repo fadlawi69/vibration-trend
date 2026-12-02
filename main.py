@@ -1,575 +1,521 @@
-"""Vibration trend classification and onset estimation (stdlib only).
+"""Vibration trend classification and onset estimation.
 
-Reads one JSON case {timestamps, values} per .in file from MAKEFUN_INPUT_DIR
-and writes {label, onset_time} per .out file to MAKEFUN_OUTPUT_DIR. All
-analysis is in log space over the active readings (inactive floor blocks
-excluded; isolated glitches count as active for the brief's counting rules
-but are removed before baseline estimation).
+For every case file <id>.in in MAKEFUN_INPUT_DIR (default /input) holding one
+JSON object {"timestamps": [...], "values": [...]}, write <id>.out in
+MAKEFUN_OUTPUT_DIR (default /output) holding one JSON object
+{"label": <one of the five labels>, "onset_time": <number or null>}.
+The classifier is also importable as solve(timestamps, values).
+
+Method, all in log space:
+  1. Mask inactive floor readings (a tight low cluster far below the active
+     level, or below an absolute floor amplitude when the series has a clear
+     active population).  What remains is the active series.
+  2. Rules A and B: too few active readings, or too short an active span,
+     is insufficient_data regardless of shape.
+  3. Drop isolated glitches (single readings far from an otherwise agreeing
+     neighbourhood); glitches still count as active readings for the rules.
+  4. Search a persistent upward departure (a split of the series into a
+     before level and an after level), refine its onset by walking back to
+     the baseline, test that the elevation persists, and separate a step
+     from a sustained rise by whether the level keeps climbing afterwards.
+     For slow climbs, refine the onset again by extrapolating the chord
+     between the quarter and three-quarter contrast crossings back to the
+     baseline level.
+  5. Search a spike: a run of elevated readings that recovers toward the
+     earlier baseline, guarded against recurring levels / duty cycles (an
+     elevated-fraction veto and a recurrence veto), against restart
+     transients (a decaying run right after a long gap), and with a stricter
+     path for short runs of two or three readings at coarse sampling.
+  6. Any candidate must pass the confirmation gate (enough active readings
+     before onset spanning enough days, and enough at or after onset
+     spanning enough days) before it is named; a clear departure that can
+     be neither confirmed nor dismissed lands in insufficient_data, and a
+     departure back to a level the series held before is no change at all.
+Everything is deterministic: fixed windows, medians everywhere, no clocks,
+no randomness.
 """
+
 import json
 import math
 import os
-from bisect import bisect_left, insort
 
-INSUFFICIENT = "insufficient_data"
-NO_CHANGE = "no_change"
-RISE = "sustained_rise"
-STEP = "step_stable"
-SPIKE = "spike_recovery"
-
-MIN_ACTIVE = 15          # brief rule A
-MIN_SPAN = 14.0          # brief rule B
-PRE_COUNT, PRE_SPAN = 6, 10.0    # confirmation: strictly before onset
-POST_COUNT, POST_SPAN = 7, 14.0  # confirmation: at or after onset
-CONTRAST = 0.13          # min log contrast for a real departure (~14%)
-SPIKE_FLOOR = 0.24       # min log elevation for a spike candidate (~27%)
+SPIKE_FLOOR = 0.24        # minimum log elevation of any accepted spike region
+SPIKE_SHORT_FLOOR = 0.45  # stricter floor for two/three-reading spike regions
+_ELEV = 0.30              # log elevation above baseline that marks a reading elevated
+_FLOOR_ABS = 0.15         # absolute amplitude of inactive floor readings
+_MIN_CONTRAST = 0.15      # minimum log contrast of a persistent-change candidate
 
 
-def med(xs):
+def _med(xs):
     s = sorted(xs)
     n = len(s)
+    if n == 0:
+        return 0.0
     h = n // 2
-    return s[h] if n % 2 else 0.5 * (s[h - 1] + s[h])
+    if n % 2:
+        return s[h]
+    return 0.5 * (s[h - 1] + s[h])
 
 
-def rollq(x, w, q):
-    """Rolling quantile of x with a centred window of width w (shrinks at edges)."""
-    n = len(x)
-    h = w // 2
-    win = sorted(x[:min(n, h + 1)])
+def _roll_med(ys, w):
+    """Centred rolling median with window w, shrinking at the edges."""
+    n = len(ys)
+    if n == 0:
+        return []
+    half = w // 2
     out = []
     for i in range(n):
-        out.append(win[int(q * (len(win) - 1))])
-        lo = i - h
-        if lo >= 0:
-            del win[bisect_left(win, x[lo])]
-        hi = i + h + 1
-        if hi < n:
-            insort(win, x[hi])
+        lo = i - half
+        if lo < 0:
+            lo = 0
+        hi = i + half + 1
+        if hi > n:
+            hi = n
+        out.append(_med(ys[lo:hi]))
     return out
 
 
-def rollq_trail(x, w, q):
-    """Rolling quantile over the trailing window x[i-w+1..i] only."""
-    n = len(x)
-    win = []
-    out = []
+def _active_mask(values):
+    """True for active readings, False for inactive floor readings.
+
+    A reading is inactive when it sits below one twentieth of the series'
+    robust upper level (a relative floor, taken at the ninetieth
+    percentile so a majority of floor readings cannot drag the reference
+    down to themselves), or below the absolute floor amplitude when at
+    least fifteen readings clear that amplitude (so a genuinely quiet
+    series is not masked away entirely).
+    """
+    n = len(values)
+    if n == 0:
+        return []
+    srt = sorted(values)
+    ref = srt[min(n - 1, int(0.9 * n))]
+    abs_on = sum(1 for v in values if v >= _FLOOR_ABS) >= 15
+    rel = ref / 20.0
+    mask = []
+    for v in values:
+        low = v < rel or (abs_on and v < _FLOOR_ABS)
+        mask.append(not low)
+    return mask
+
+
+def _glitch_flags(ys):
+    """Flag isolated readings that disagree with an agreeing neighbourhood.
+
+    A reading is a glitch when both neighbours on each side agree with each
+    other (small spread around their median) yet the reading itself sits far
+    from that median.  Periodic patterns (alternating duty levels, cycle
+    peaks) give the neighbourhood a large spread and are never flagged.
+    """
+    n = len(ys)
+    flags = [False] * n
     for i in range(n):
-        insort(win, x[i])
-        if len(win) > w:
-            del win[bisect_left(win, x[i - w])]
-        out.append(win[int(q * (len(win) - 1))])
-    return out
-
-
-def seg_se(seg):
-    """Robust standard error of a segment's median."""
-    if len(seg) < 3:
-        return 0.05
-    m = med(seg)
-    mad = med([abs(u - m) for u in seg])
-    return 1.4826 * mad / math.sqrt(len(seg)) + 1e-9
-
-
-def significant(diff, seg_a, seg_b):
-    if diff <= CONTRAST:
-        return False
-    return diff > 4.5 * math.hypot(seg_se(seg_a), seg_se(seg_b))
-
-
-def diff_sigma(x):
-    """Noise scale from successive differences (robust to level shifts)."""
-    if len(x) < 3:
-        return 0.1
-    d = [abs(x[i] - x[i - 1]) for i in range(1, len(x))]
-    return 1.4826 * med(d) / math.sqrt(2.0) + 1e-9
-
-
-def active_mask(t, v):
-    """True for active readings. A low run is an inactive block when its
-    level sits far below the outside level (a rising series' early baseline
-    does not) and it spans >= 5 days, has >= 6 readings, or has >= 2 readings
-    all deep below the operating level; short shallow low runs are
-    duty-cycle lows and stay active, as do isolated low glitches."""
-    n = len(v)
-    sv = sorted(v)
-    high = sv[min(len(sv) - 1, int(0.9 * len(sv)))]
-    low_thr = 0.18 * high
-    deep_thr = 0.10 * high
-    outside = [v[i] for i in range(n) if v[i] >= low_thr]
-    out_level = med(outside) if outside else high
-    keep = [True] * n
-    i = 0
-    while i < n:
-        if v[i] >= low_thr:
-            i += 1
+        nb = []
+        for j in (i - 2, i - 1, i + 1, i + 2):
+            if 0 <= j < n:
+                nb.append(ys[j])
+        if len(nb) < 2:
             continue
-        j = i
-        while j + 1 < n and v[j + 1] < low_thr:
-            j += 1
-        run_max = max(v[i:j + 1])
-        if med(v[i:j + 1]) < 0.12 * out_level and (
-                t[j] - t[i] >= 5.0 or j - i + 1 >= 6
-                or (j - i + 1 >= 2 and run_max < deep_thr)):
-            for k in range(i, j + 1):
-                keep[k] = False
-        i = j + 1
-    return keep
+        m = _med(nb)
+        spread = _med([abs(x - m) for x in nb])
+        if abs(ys[i] - m) > max(0.9, 6.0 * spread + 0.35):
+            flags[i] = True
+    return flags
 
 
-def glitch_mask(x):
-    """Isolated single readings far from two mutually consistent neighbours
-    whose own level is rare in the series (a duty cycle's recurring level is
-    never rare, so its readings are never mistaken for glitches)."""
-    n = len(x)
-    g = [False] * n
-    xs = sorted(x)
-    rare = max(3, int(0.04 * n))
-    for i in range(1, n - 1):
-        a, b, c = x[i - 1], x[i], x[i + 1]
-        if abs(a - c) >= 0.4 or abs(b - 0.5 * (a + c)) <= 0.85:
-            continue
-        near = bisect_left(xs, b + 0.35) - bisect_left(xs, b - 0.35)
-        if near <= rare:
-            g[i] = True
-    return g
-
-
-def prefix(b):
-    p = [0.0]
-    for u in b:
-        p.append(p[-1] + u)
-    return p
-
-
-def best_split(b, imax=None):
-    """Split maximising mean(b[i:]) - mean(b[:i]) (upward changes only);
-    imax optionally caps the split index."""
-    p = prefix(b)
-    m = len(b)
-    top = m - 4 if imax is None else min(m - 4, imax)
-    best_i, best_s = -1, 0.0
-    for i in range(5, top):
-        s = (p[m] - p[i]) / (m - i) - p[i] / i
-        if s > best_s:
-            best_i, best_s = i, s
-    return best_i, best_s
-
-
-def spike_regions(s):
-    """Candidate elevated regions grown around the lightly smoothed
-    series' highest peaks: each is the contiguous run above pre_level +
-    45% of its peak elevation (one dipping reading tolerated). Up to 5."""
-    m = len(s)
-    peaks = sorted((i for i in range(1, m - 1) if s[i] >= s[i - 1] and s[i] >= s[i + 1]),
-                   key=lambda i: -s[i])
-    out = []
-    used = []
-    examined = 0
-    for p in peaks:
-        if len(out) >= 5 or examined >= 60:
-            break
-        if p < 3 or m - p < 4 or any(abs(p - u) < 6 for u in used):
-            continue
-        used.append(p)
-        examined += 1
-        pre_level = med(s[max(0, p - 40):p])
-        thr = pre_level + 0.45 * (s[p] - pre_level)
-        j = p
-        dip = 0
-        while j > 0:
-            if s[j - 1] > thr:
-                j -= 1
-                dip = 0
-            elif dip < 1 and j >= 2 and s[j - 2] > thr:
-                j -= 1
-                dip += 1
-            else:
-                break
-        k = p + 1
-        dip = 0
-        while k < m:
-            if s[k] > thr:
-                k += 1
-                dip = 0
-            elif dip < 1 and k + 1 < m and s[k + 1] > thr:
-                k += 1
-                dip += 1
-            else:
-                break
-        if j >= 3 and m - k >= 3 and k - j >= 2:
-            out.append((j, k))
-    return out
-
-
-def refine_onset(kt, bt, s3, approx, pre_level, margin, contrast, kx=None, mode="step"):
-    """Stage 1: walk back from inside the departure on the trailing
-    baseline (a centred baseline would leak the departure backwards).
-    Stage 2: first sustained crossing of the lightly smoothed series
-    above the pre level near that point, interpolated in time (inside a
-    wide gap the crossing is placed 65% across). Stage 3: quartile-chord
-    extrapolation for gradual departures. Returns (onset, departed idx)."""
-    half = bt[:max(6, approx // 2)]
-    mad_b = med([abs(u - pre_level) for u in half])
-    off1 = min(max(0.45 * margin, 2.5 * mad_b), 0.5 * contrast)
-    thr1 = pre_level + off1
-    i = approx
-    dip = 0
-    while i > 0:
-        if bt[i - 1] > thr1:
-            i -= 1
-            dip = 0
-        elif dip < 1 and i >= 2 and bt[i - 2] > thr1:
-            i -= 1
-            dip += 1
-        else:
-            break
-    mad_s = med([abs(u - pre_level) for u in s3[:max(6, approx // 2)]])
-    off2 = min(max(0.5 * margin, 2.5 * mad_s), 0.7 * contrast)
-    thr2 = pre_level + off2
-    reach = pre_level + 0.35 * contrast
-    lo = max(0, i - 9)
-    hi = min(len(kt) - 1, i + 2)
-    j = lo
-    while j <= hi:
-        if s3[j] > thr2 and med(s3[j:j + 3]) > thr2:
-            below = 0
-            committed = False
-            for u in s3[j:j + 14]:
-                if u > reach:
-                    committed = True
-                    break
-                if u <= thr2:
-                    below += 1
-                    if below >= 2:
-                        break
-                else:
-                    below = 0
-            if committed:
-                break
-        j += 1
-    if j > hi:
-        j = i
-    if j == 0:
-        return kt[0], 0
-    if kt[j] - kt[j - 1] > 2.0:
-        return kt[j - 1] + 0.65 * (kt[j] - kt[j - 1]), j
-    y0, y1 = s3[j - 1], s3[j]
-    if y1 <= y0:
-        return kt[j], j
-    f = (thr2 - y0) / (y1 - y0)
-    f = min(1.0, max(0.0, f))
-    onset = kt[j - 1] + f * (kt[j] - kt[j - 1])
-    # a slow gradual departure crosses the threshold late; when the trend
-    # just after the crossing is shallow, back-extrapolate it to the
-    # threshold for a less biased onset
-    j2 = j
-    while j2 + 1 < len(kt) and kt[j2 + 1] - kt[j] <= 12.0:
-        j2 += 1
-    seg = s3[j:j2 + 1]
-    if len(seg) >= 6:
-        third = len(seg) // 3
-        ya, yc = med(seg[:third]), med(seg[-third:])
-        ta, tc = med(kt[j:j + third]), med(kt[j2 - third + 1:j2 + 1])
-        if tc > ta and ya < thr2 + 0.5 * off2:
-            slope = (yc - ya) / (tc - ta)
-            if 0.002 < slope and slope * 4 < 0.5 * off2:
-                o_fit = ta + (thr2 - ya) / slope
-                if kt[j] - 20.0 <= o_fit < onset:
-                    onset = o_fit
-    # Stage 3 (step/rise only): a gradual departure crosses any fixed
-    # threshold late, by an amount growing with the ramp's duration.
-    # Measure the empirical rise on a wide-smoothed series — the times it
-    # crosses 25% and 75% of the contrast, anchored at approx. Only when
-    # that climb takes > 10 days (genuinely gradual; an abrupt change
-    # climbs in ~0-3 days and stage 2 locates it) is the onset
-    # re-estimated by extrapolating the quartile chord back to the pre
-    # level, as a bounded correction of stage 2.
-    if mode == "step" and kx is not None and contrast > 0:
-        m = len(kt)
-        gaps = [kt[i + 1] - kt[i] for i in range(m - 1)]
-        dt_med = med(gaps) if gaps else 1.0
-        wdt = int(round(9.0 / max(dt_med, 1e-6)))
-        wdt = max(3, min(21, wdt))
-        if wdt % 2 == 0:
-            wdt += 1
-        w = rollq(kx, wdt, 0.6)
-        thr25 = pre_level + 0.25 * contrast
-        thr75 = pre_level + 0.75 * contrast
-        a25 = -1
-        for i2 in range(approx, 0, -1):
-            if w[i2] <= thr25 and w[i2 - 1] <= thr25:
-                a25 = i2 + 1
-                break
-        if a25 >= 0 and a25 < m:
-            a75 = -1
-            for i2 in range(a25, m):
-                if w[i2] >= thr75:
-                    a75 = i2
-                    break
-            if a75 > a25:
-                span = kt[a75] - kt[a25]
-                if span > 10.0:
-                    o_fit = kt[a25] - 0.5 * span
-                    if onset - 45.0 <= o_fit <= onset - 3.0:
-                        onset = o_fit
-    return onset, j
-
-
-def confirmed(at, first_idx):
-    """The brief's confirmation gate, counted on active readings (glitches
-    included), split at the first departed active reading."""
-    if first_idx < PRE_COUNT or len(at) - first_idx < POST_COUNT:
+def _gate(active_times, onset):
+    """The brief's confirmation gate for a change at the given onset."""
+    pre = [t for t in active_times if t < onset]
+    post = [t for t in active_times if t >= onset]
+    if len(pre) < 6 or len(post) < 7:
         return False
-    if at[first_idx - 1] - at[0] < PRE_SPAN:
+    if pre[-1] - pre[0] < 10.0:
         return False
-    if at[-1] - at[first_idx] < POST_SPAN:
+    if post[-1] - post[0] < 14.0:
         return False
     return True
 
 
-def excursions(b, thr, min_len=1):
-    """Number of separate runs of b strictly above thr, of length >= min_len."""
-    n = 0
-    run = 0
-    for u in b:
-        if u > thr:
-            run += 1
-        else:
-            if run >= min_len:
-                n += 1
-            run = 0
-    if run >= min_len:
-        n += 1
-    return n
+def _refine_slow(ct, cy, base, onset2, bidx):
+    """Stage 3 onset refinement for slow climbs (quartile-chord method).
+
+    On a wide-smoothed copy of the series, starting the search at the
+    walk-back onset, find where the level crosses a quarter and three
+    quarters of the total contrast.  When that climb takes more than ten
+    days, the walk-back onset is biased late, so extrapolate the chord
+    between the two crossings back down toward the baseline level.  Two
+    guards keep the correction honest: the crossings are searched only
+    from the departure itself (a noise excursion earlier in the series
+    cannot pose as the quarter crossing), and a departure that jumps
+    abruptly across the walk-back onset is a step or the first stage of
+    a two-stage change, whose onset the walk-back already found, so it
+    is left alone.  Abrupt changes, whose crossings nearly coincide,
+    and gap jumps are likewise untouched.
+    """
+    m = len(cy)
+    w = max(4, m // 5)
+    ctot = _med(cy[m - w:]) - base
+    if ctot <= 0:
+        return onset2
+    nblocks = 240
+    bsz = max(1, (m + nblocks - 1) // nblocks)
+    bmed = []
+    bt = []
+    for s in range(0, m, bsz):
+        bmed.append(_med(cy[s:s + bsz]))
+        bt.append(ct[min(m - 1, s + bsz - 1)])
+    sm = _roll_med(bmed, 5)
+    start = min(len(sm) - 1, bidx // bsz)
+    i25 = None
+    i75 = None
+    for i in range(start, len(sm)):
+        if i25 is None and sm[i] >= base + 0.25 * ctot:
+            i25 = i
+        if i75 is None and sm[i] >= base + 0.75 * ctot:
+            i75 = i
+    if i25 is None or i75 is None:
+        return onset2
+    t25 = bt[i25]
+    t75 = bt[i75]
+    if t75 - t25 <= 10.0:
+        return onset2
+    ib = None
+    ia = None
+    for i in range(len(sm)):
+        if ib is None and bt[i] >= onset2 - 2.0:
+            ib = i
+        if ia is None and bt[i] >= onset2 + 2.0:
+            ia = i
+    if ib is not None and ia is not None and sm[ia] - sm[ib] >= 0.30:
+        return onset2  # an abrupt jump across the onset: a step, or the
+        # first stage of a two-stage change; the chord presumes one climb
+    onset3 = t25 - 0.4 * (t75 - t25)
+    lo = onset2 - max(10.0, 0.75 * (t75 - t25))
+    if onset3 < lo:
+        onset3 = lo
+    if onset3 > t25:
+        onset3 = t25
+    if onset3 < ct[0]:
+        onset3 = ct[0]
+    return onset3
 
 
-def classify(t, v):
-    keep = active_mask(t, v)
-    at = [t[i] for i in range(len(t)) if keep[i]]
-    av = [v[i] for i in range(len(t)) if keep[i]]
-    if len(at) < MIN_ACTIVE or at[-1] - at[0] < MIN_SPAN:
-        return INSUFFICIENT, None
-    x = [math.log(u) for u in av]
-    gl = glitch_mask(x)
-    kept_pos = [i for i in range(len(at)) if not gl[i]]
-    kt = [at[i] for i in kept_pos]
-    kx = [x[i] for i in kept_pos]
-    m = len(kx)
+def _persistent(ct, cy, sigma):
+    """Best persistent upward departure, or None.
+
+    Returns a dict with the label (step_stable or sustained_rise), the
+    refined onset, the post contrast, the post tail level, and diagnostics
+    (second-half post median, contrast baseline, smoothed post peak) the
+    caller uses to tell a genuine step from one tall excursion that fell
+    back.  Candidates whose post tail falls back toward the baseline, or
+    whose later post segment still sits near it in its lowest quarter (an
+    oscillating level rather than a departure), are rejected here; the
+    caller decides what they mean.
+    """
+    m = len(cy)
     if m < 10:
-        return INSUFFICIENT, None
-    b = rollq(kx, 13, 0.6)
-    bt = rollq_trail(kx, 13, 0.6)
-    s3 = rollq(kx, 3, 0.6)
-    s5 = rollq(kx, 5, 0.6)
-
-    # --- candidate: one upward change (step or rise) ---
-    s, _ = best_split(b)
-    step_ok = False
-    c1 = 0.0
-    if s > 0:
-        c1 = med(b[s:]) - med(b[:s])
-        step_ok = significant(c1, b[:s], b[s:])
-        # a two-stage departure: walk the split back through significant
-        # sub-splits; the earliest whose following segment is long enough
-        # and starts flat (a stage, not the inside of one rise) is onset
-        origin = s
-        probe = s
-        cap = probe - 7
-        for _ in range(4):
-            if not step_ok or probe < 12:
-                break
-            s0, _ = best_split(b[:probe], imax=cap)
-            if s0 < 0:
-                break
-            mid = b[s0:probe]
-            c0 = med(mid) - med(b[:s0])
-            if not significant(c0, b[:s0], mid):
-                break
-            head = mid[:min(16, len(mid))]
-            third = max(1, len(head) // 3)
-            trend = med(head[2 * third:]) - med(head[:third])
-            if len(mid) >= 12 and trend <= 0.2 * c0:
-                origin = s0
-                break
-            probe = s0
-            cap = s0 - 7
-        if origin != s:
-            s = origin
-            c1 = med(b[s:]) - med(b[:s])
-            step_ok = significant(c1, b[:s], b[s:])
-
-    # --- candidate: an elevated burst that recovers (spike) ---
-    spike_ok = False
-    spike_sig = False
-    e1 = 0.0
-    j = k = -1
-    for rj, rk in spike_regions(s3):
-        pre_s, mid_s, post_s = s3[:rj], s3[rj:rk], s3[rk:]
-        pk = med(mid_s)
-        ce1 = pk - med(pre_s)
-        ce2 = pk - med(post_s)
-        net = med(post_s) - med(pre_s)
-        csig = significant(ce1, pre_s, mid_s)
-        decay0 = med(mid_s[len(mid_s) // 2:]) < med(mid_s[:max(1, len(mid_s) // 2)]) - 0.3
-        after_gap0 = rj > 0 and kt[rj] - kt[rj - 1] > 5.0
-        transient0 = after_gap0 and (decay0 or kx[rj] - kx[rk - 1] > 0.15)
-        if csig and ce1 > e1 and ce1 >= SPIKE_FLOOR and not transient0:
-            spike_sig = True
-            e1 = ce1
-        decay = decay0
-        after_gap = after_gap0
-        transient = transient0
-        span_ok = kt[rk - 1] - kt[rj] >= 1.0 and rk - rj >= 4
-        # an elevation that recurs elsewhere in the series is a recurring
-        # operating level, not a one-off spike
-        thr_rec = med(pre_s) + 0.5 * ce1
-        others = (excursions(s3[:rj], thr_rec, 3)
-                  + excursions(s3[rk:], thr_rec, 3))
-        # sampling-aware guard: if many readings outside the region also
-        # sit near the elevated level, the "spike" is one phase of a duty
-        # cycle or a recurring level, whatever its shape
-        n_out = m - (rk - rj)
-        frac_out = (sum(1 for i2 in range(m)
-                        if not (rj <= i2 < rk) and kx[i2] > thr_rec) / n_out
-                    if n_out > 0 else 1.0)
-        if (csig and ce1 >= SPIKE_FLOOR and ce2 > 0.5 * ce1 and net < 0.55 * ce1
-                and span_ok and not transient and others < 2
-                and frac_out <= 0.25
-                and (ce1 >= 0.35 or (rk - rj >= 6 and others == 0))):
-            spike_ok = True
-            j, k, e1 = rj, rk, ce1
-            break
-        # short region: at coarse sampling a genuine multi-day spike can
-        # hold only 2-3 readings. Accept only under stricter evidence:
-        # every raw reading well elevated and level (a decaying transient
-        # head is not), a multi-day span keyed to the timestamps, full
-        # recovery, and no other >= 2-reading elevated run anywhere else
-        if 2 <= rk - rj < 4 and csig and ce1 >= 0.45:
-            raw = kx[rj:rk]
-            others2 = (excursions(kx[:max(0, rj - 2)], thr_rec, 2)
-                       + excursions(kx[rk + 2:], thr_rec, 2))
-            if (not transient and kt[rk - 1] - kt[rj] >= 1.0
-                    and min(raw) > med(pre_s) + 0.55 * ce1
-                    and max(raw) - min(raw) < 0.35 * ce1
-                    and ce2 > 0.6 * ce1 and net < 0.4 * ce1
-                    and others2 == 0 and frac_out <= 0.25):
-                spike_ok = True
-                j, k, e1 = rj, rk, ce1
-                break
-
-    if spike_ok:
-        pre_level = med(b[:j])
-        sig = diff_sigma(kx[:j])
-        margin = min(0.35 * e1, max(0.05, 2.0 * sig))
-        onset, dep = refine_onset(kt, bt, s5, j + min(2, (k - j) // 2),
-                                  pre_level, margin, e1, kx, "spike")
-        if confirmed(at, kept_pos[dep]):
-            return SPIKE, onset
-    if step_ok:
-        # the mean-optimal split can sit deep inside a gradual rise, so
-        # estimate the pre level from the first half of the pre segment
-        pre_level = med(b[:max(6, s // 2)])
-        sig = diff_sigma(kx[:s])
-        margin = min(0.35 * c1, max(0.05, 2.0 * sig))
-        onset, dep = refine_onset(kt, bt, s5, s, pre_level, margin, c1, kx)
-        if confirmed(at, kept_pos[dep]):
-            post_b = b[dep:]
-            # persistence: a genuine change stays departed; a cycle phase
-            # falls back below it repeatedly. credibility: the pre
-            # baseline must not wander more than the departure itself
-            pre_b = b[:dep]
-            pre_med = med(pre_b)
-            wander = 2.5 * med([abs(u - pre_med) for u in pre_b])
-            below = sum(1 for u in post_b if u < pre_level + 0.35 * c1)
-            if below <= 0.35 * len(post_b) and wander <= c1:
-                label = STEP
-                if len(post_b) >= 8:
-                    h = len(post_b)
-                    a = med(post_b[h // 8:h // 2])
-                    c = med(post_b[3 * h // 4:])
-                    se = math.hypot(seg_se(post_b[h // 8:h // 2]),
-                                    seg_se(post_b[3 * h // 4:]))
-                    if c - a > max(0.07, 0.18 * c1, 3.25 * se):
-                        label = RISE
-                return label, onset
-
-    # --- no confirmed change: rule C tail, then the ambiguous zone ---
-    tail_elevated = False
-    for ln in (5, 4, 3, 2):
-        if m - ln < 8:
+        return None
+    # Split search over block means (prefix sums keep it linear per split).
+    nblocks = 480
+    bsz = max(1, (m + nblocks - 1) // nblocks)
+    bmean = []
+    bcount = []
+    bstart = []
+    for s in range(0, m, bsz):
+        seg = cy[s:s + bsz]
+        bmean.append(sum(seg) / len(seg))
+        bcount.append(len(seg))
+        bstart.append(s)
+    nb = len(bmean)
+    pw = [0.0] * (nb + 1)
+    pc = [0] * (nb + 1)
+    for i in range(nb):
+        pw[i + 1] = pw[i] + bmean[i] * bcount[i]
+        pc[i + 1] = pc[i] + bcount[i]
+    best = None
+    for s in range(1, nb):
+        npre = pc[s]
+        npost = pc[nb] - pc[s]
+        if npre < 4 or npost < 4:
             continue
-        base = med(b[:-ln])
-        tail = kx[-ln:]
-        tmed = med(tail)
-        if tmed - base < CONTRAST or min(tail) < base + 0.5 * CONTRAST:
+        con = (pw[nb] - pw[s]) / npost - pw[s] / npre
+        if con <= 0:
             continue
-        if max(b[:-ln]) > tmed - 0.05:
-            continue  # a return to an earlier high regime, not a departure
-        tail_elevated = True
-        if kx[-1] - base < 0.55 * (tmed - base):
-            continue  # decayed back: a restart transient, not rule C
-        pos = bisect_left(at, kt[-ln])
-        if pos > 0 and at[-1] - 0.5 * (at[pos - 1] + kt[-ln]) < 7.0:
-            return INSUFFICIENT, None
-    # recurring operating levels or a strong cycle: the departures repeat,
-    # so they are the machine's normal behaviour, not a change
-    medb = med(b)
+        z = con / (sigma * math.sqrt(1.0 / npre + 1.0 / npost))
+        if best is None or z > best[0]:
+            best = (z, s)
+    if best is None:
+        return None
+    z, sb = best
+    split = bstart[sb]
+    if split < 1 or split >= m:
+        return None
+    c_med = _med(cy[split:]) - _med(cy[:split])
+    if c_med < _MIN_CONTRAST or z < 4.0:
+        return None
+    # Baseline from the earliest readings, then walk back to its departure.
+    # The walk-back baseline uses only the earliest readings (later ones
+    # may already be a first stage of the change, and the local level just
+    # before a step can sit above the global pre level, which would pull
+    # the onset early).  The contrast baseline is then refined to the
+    # median of everything before the onset, so a noisy or two-level start
+    # cannot dilute the contrast of a small step.  The onset itself sits
+    # between the last baseline reading and the first departed one, weighted
+    # toward the departed side when the bracketing gap is wide, because a
+    # change timed at a reading must not be placed half a wide gap early.
+    m0 = min(split, max(6, m // 5))
+    if m0 < 3:
+        m0 = split
+    base = _med(cy[:m0])
+    delta = max(0.05, 0.9 * sigma)
+    w = 5 if m < 2000 else 7
+    sm = _roll_med(cy, w)
+    b = split
+    while b > 0 and sm[b - 1] > base + delta:
+        b -= 1
+    if b >= 1:
+        gap = ct[b] - ct[b - 1]
+        wg = 0.5 if gap <= 4.0 else 0.68
+        onset = ct[b - 1] + wg * gap
+    else:
+        onset = ct[0]
+    if b >= 3:
+        base = _med(cy[:b])
+    post = cy[b:]
+    if len(post) < 3:
+        return None
+    c_post = _med(post) - base
+    if c_post < _MIN_CONTRAST:
+        return None
+    h = max(1, len(post) // 2)
+    hb = _med(post[h:]) if len(post) > h else _med(post)
+    if hb - base < 0.45 * c_post:
+        return None  # the tail of the post segment falls back: temporary
+    sp = sorted(post[len(post) // 2:])
+    if sp[len(sp) // 4] - base < 0.40 * c_post:
+        return None  # a quarter of the later post segment still sits near
+        # the baseline: an oscillating level, not a persistent departure
+        # (the early post segment of a genuine climb starts at the
+        # baseline, so only the later half is a fair test)
+    peak_sm = max(_roll_med(post, w))
+    third = max(1, len(post) // 3)
+    head = _med(post[:third])
+    tail = _med(post[len(post) - third:])
+    label = "step_stable"
+    if tail - head >= max(0.15, 0.30 * c_post):
+        label = "sustained_rise"
+    onset = _refine_slow(ct, cy, base, onset, b)
+    return {"label": label, "onset": onset, "contrast": c_post,
+            "tail_level": tail, "hb": hb, "base": base, "peak_sm": peak_sm}
 
-    def band_transitions(series, centre):
-        state = 0
-        n = 0
-        for u in series:
-            new = 1 if u > centre + 0.5 * CONTRAST else (-1 if u < centre - 0.5 * CONTRAST else state)
-            if new != state and new != 0:
-                n += 1
-                state = new
-        return n
 
-    if (excursions(b, medb + CONTRAST) >= 3 or band_transitions(b, medb) >= 4
-            or excursions(s3, med(s3) + CONTRAST) >= 4
-            or band_transitions(s3, med(s3)) >= 8):
-        return NO_CHANGE, None
-    # a "change" whose new level matches an earlier sustained flat regime
-    # is a return to that regime, not a departure
-    if step_ok or spike_ok:
-        post_level = med(b[s:]) if step_ok else med(s3[j:k])
-        start = s if step_ok else j
-        for a0 in range(0, max(0, start - 9)):
-            win = b[a0:a0 + 10]
-            wm = med(win)
-            if abs(wm - post_level) < 0.05 and med([abs(u - wm) for u in win]) < 0.06:
-                return NO_CHANGE, None
-    if tail_elevated or step_ok or spike_sig or c1 > CONTRAST:
-        return INSUFFICIENT, None
-    return NO_CHANGE, None
+def _spike(ct, cy):
+    """Best recovering elevation (spike), or None.
+
+    A candidate is a run of readings elevated above the series baseline
+    that afterwards returns near that baseline.  Runs separated by a single
+    mildly dipped reading are merged.  Guards: a minimum elevation floor
+    (stricter for two/three-reading runs, which must also be level, span at
+    least a day, and clear the higher floor at every reading), a recurrence
+    veto (no second elevated run), an elevated-fraction veto (too much of
+    the rest of the series near the spike level means a recurring operating
+    level, not a spike), and a restart-transient veto (a run that decays
+    across a long preceding gap).
+    """
+    m = len(cy)
+    if m < 8:
+        return None
+    lb = _med(cy)
+    elev = [y > lb + _ELEV for y in cy]
+    raw = []
+    i = 0
+    while i < m:
+        if elev[i]:
+            j = i
+            while j + 1 < m and elev[j + 1]:
+                j += 1
+            raw.append([i, j])
+            i = j + 1
+        else:
+            i += 1
+    runs = []
+    for r in raw:
+        if runs and r[0] - runs[-1][1] == 2 and cy[runs[-1][1] + 1] > lb + 0.12:
+            runs[-1][1] = r[1]
+        else:
+            runs.append(r)
+    best = None
+    for ri in range(len(runs)):
+        s, e = runs[ri]
+        cnt = e - s + 1
+        if cnt < 2 or s < 1:
+            continue
+        seg = cy[s:e + 1]
+        level = _med(seg)
+        peak = max(seg)
+        if level - lb < SPIKE_FLOOR:
+            continue
+        if cnt <= 3:
+            if min(seg) - lb < SPIKE_SHORT_FLOOR:
+                continue
+            if max(seg) - min(seg) > 0.4:
+                continue
+            if ct[e] - ct[s] < 1.0:
+                continue
+        elif level - lb < SPIKE_SHORT_FLOOR and cnt < 6:
+            continue
+        after = cy[e + 1:]
+        if len(after) < 3:
+            continue
+        if _med(after) - lb > 0.30 or _med(after[:10]) - lb > 0.30:
+            continue  # does not recover toward the earlier baseline
+        before = cy[:s]
+        if before and abs(_med(before) - lb) > 0.30:
+            continue  # the run does not sit on this baseline
+        veto = False
+        for rj in range(len(runs)):
+            if rj == ri:
+                continue
+            s2, e2 = runs[rj]
+            if e2 - s2 + 1 >= 2 and _med(cy[s2:e2 + 1]) - lb >= SPIKE_FLOOR:
+                veto = True  # a second elevated region: recurrence
+                break
+        if veto:
+            continue
+        near = 0
+        for k in range(m):
+            if k < s or k > e:
+                if cy[k] > level - 0.25:
+                    near += 1
+        if m - cnt > 0 and near / float(m - cnt) > 0.25:
+            continue  # too much of the series lives near the spike level
+        if ct[s] - ct[s - 1] > 5.0:
+            first = seg[0] if cnt < 4 else _med(seg[:2])
+            last = seg[-1] if cnt < 4 else _med(seg[len(seg) - 2:])
+            if first - last > 0.15:
+                continue  # decaying run right after a long gap: a transient
+        gap = ct[s] - ct[s - 1]
+        wg = 0.5 if gap <= 4.0 else 0.68
+        onset = ct[s - 1] + wg * gap
+        score = (level - lb, cnt)
+        if best is None or score > best[0]:
+            best = (score, onset, peak - lb)
+    if best is None:
+        return None
+    return {"onset": best[1], "peak": best[2]}
 
 
-def solve(t, v):
+def _spurious_burst(ct, cy, pers):
+    """True when an unconfirmable candidate's level is one the series
+    already visits all the time: at least a fifth of the pre-onset
+    readings sit near the candidate's tail level.  That is the crest of
+    a cycle or a similar wiggle, not a departure; a genuinely new level
+    (a late step, a rule-C tail, an ambiguous short segment) has
+    essentially no pre-onset readings near it and stays insufficient."""
+    onset = pers["onset"]
+    pre_t = []
+    near = 0
+    for k in range(len(ct)):
+        if ct[k] < onset:
+            pre_t.append(ct[k])
+            if abs(cy[k] - pers["tail_level"]) <= 0.15:
+                near += 1
+    if len(pre_t) < 6 or pre_t[-1] - pre_t[0] < 10.0:
+        return False
+    return near >= 0.20 * len(pre_t)
+
+
+def _returns_to_earlier(cy, pers):
+    """True when the candidate's tail level is a level the series held at
+    its start and later left far below: a return, not a new change."""
+    w = max(6, len(cy) // 5)
+    first = _med(cy[:w])
+    if abs(pers["tail_level"] - first) > 0.15:
+        return False
+    srt = sorted(cy)
+    q10 = srt[max(0, int(0.10 * (len(srt) - 1)))]
+    return pers["tail_level"] - q10 >= 0.30
+
+
+def _classify(ts, vs):
+    n = len(ts)
+    if n == 0:
+        return ("insufficient_data", None)
+    ys = [math.log(v) if v > 0 else -30.0 for v in vs]
+    act = _active_mask(vs)
+    aidx = [i for i in range(n) if act[i]]
+    if len(aidx) < 15:
+        return ("insufficient_data", None)  # rule A
+    at = [ts[i] for i in aidx]
+    if at[-1] - at[0] < 14.0:
+        return ("insufficient_data", None)  # rule B
+    ay = [ys[i] for i in aidx]
+    gfl = _glitch_flags(ay)
+    cidx = [aidx[k] for k in range(len(aidx)) if not gfl[k]]
+    if len(cidx) < 10 or len(cidx) < 0.6 * len(aidx):
+        cidx = aidx  # too much flagged: distrust the glitch mask
+    ct = [ts[i] for i in cidx]
+    cy = [ys[i] for i in cidx]
+    m = len(cy)
+    diffs = [abs(cy[i + 1] - cy[i]) for i in range(m - 1)]
+    sigma = 1.4826 * _med(diffs) / math.sqrt(2.0) if diffs else 0.05
+    sigma = min(0.4, max(0.015, sigma))
+
+    pers = _persistent(ct, cy, sigma)
+    spike = _spike(ct, cy)
+    if pers is not None and _returns_to_earlier(cy, pers):
+        pers = None
+    if pers is not None and spike is not None:
+        if spike["peak"] >= SPIKE_SHORT_FLOOR and pers["contrast"] <= 0.28:
+            pers = None  # a strong recovering spike explains the split
+        elif (pers["peak_sm"] - pers["hb"] >= 0.45
+              and pers["hb"] - pers["base"] <= 0.45 * (pers["peak_sm"] - pers["base"])):
+            pers = None  # the split is one tall excursion that fell back
+            # toward the baseline, and a real spike candidate exists
+    if pers is not None:
+        if _gate(at, pers["onset"]):
+            return (pers["label"], pers["onset"])
+        if spike is not None and _gate(at, spike["onset"]):
+            return ("spike_recovery", spike["onset"])
+        if not _spurious_burst(ct, cy, pers):
+            return ("insufficient_data", None)
+        # a level the series already visits: not a departure; fall through
+    if spike is not None:
+        if _gate(at, spike["onset"]):
+            return ("spike_recovery", spike["onset"])
+        return ("insufficient_data", None)
+    return ("no_change", None)
+
+
+def solve(timestamps, values):
+    """Classify one series; returns (label, onset_time or None)."""
     try:
-        label, onset = classify(t, v)
+        return _classify([float(t) for t in timestamps],
+                         [float(v) for v in values])
     except Exception:
-        return NO_CHANGE, None
-    if onset is not None:
-        onset = min(max(onset, t[0]), t[-1])
-    return label, onset
+        return ("insufficient_data", None)
 
 
-def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
+def _run():
+    idir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    odir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(odir, exist_ok=True)
+    for name in sorted(os.listdir(idir)):
         if not name.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-            case = json.loads(fh.read())
-        label, onset = solve(case["timestamps"], case["values"])
+        stem = name[:-3]
+        try:
+            with open(os.path.join(idir, name), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            label, onset = solve(data["timestamps"], data["values"])
+        except Exception:
+            label, onset = "insufficient_data", None
+        if onset is not None:
+            onset = round(float(onset), 4)
         out = {"label": label, "onset_time": onset}
-        stem = name[:-len(".in")]
-        with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(odir, stem + ".out"), "w", encoding="utf-8") as fh:
             fh.write(json.dumps(out) + "\n")
 
 
 if __name__ == "__main__":
-    main()
+    _run()
